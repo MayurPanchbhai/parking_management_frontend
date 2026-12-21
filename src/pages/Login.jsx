@@ -59,8 +59,11 @@ export function Login({ onLoginSuccess }) {
         onLoginSuccess(data);
       }
 
+      console.log("data", data);
+
       setFormdata(INITIAL_DATA);
-      navigate("/", { replace: true });
+
+      // navigate("/", { replace: true });
     } catch (err) {
       const data = err?.response?.data;
       setError(
