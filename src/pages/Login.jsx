@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { loginUser } from "../api/auth.api";
+import { useAuth } from "../context/AuthContext";
 
 const INITIAL_DATA = {
   contactNumber: "",
@@ -12,6 +13,7 @@ const INITIAL_DATA = {
 export function Login({ onLoginSuccess }) {
   const location = useLocation();
   const navigate = useNavigate();
+  const { login } = useAuth();
 
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -55,20 +57,20 @@ export function Login({ onLoginSuccess }) {
     try {
       const data = await loginUser(payload);
 
+      // AuthContext.login() writes token & user to localStorage and updates state
+      login(data);
+
       if (onLoginSuccess) {
         onLoginSuccess(data);
       }
 
-      console.log("data", data);
-
       setFormdata(INITIAL_DATA);
-
-      // navigate("/", { replace: true });
+      navigate("/", { replace: true });
     } catch (err) {
-      const data = err?.response?.data;
+      const responseData = err?.response?.data;
       setError(
-        data?.message ||
-          data?.error ||
+        responseData?.message ||
+          responseData?.error ||
           err?.message ||
           "Invalid contact number or password.",
       );

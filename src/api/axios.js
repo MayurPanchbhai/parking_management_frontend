@@ -10,7 +10,6 @@ const axiosClient = axios.create({
   },
 });
 
-// Attach JWT token automatically to every request
 axiosClient.interceptors.request.use(
   (config) => {
     const token = localStorage.getItem("token");
@@ -27,6 +26,8 @@ axiosClient.interceptors.response.use(
   (error) => {
     if (error.response?.status === 401) {
       localStorage.removeItem("token");
+      localStorage.removeItem("auth_user");
+      window.dispatchEvent(new Event("auth:unauthorized"));
     }
     return Promise.reject(error);
   },
