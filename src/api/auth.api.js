@@ -1,6 +1,6 @@
 /** @format */
 
-import axiosClient from "./axios";
+import axiosClient from "./axiosClient";
 
 export const signupUser = async (payload) => {
   const response = await axiosClient.post("/user/signup", payload);

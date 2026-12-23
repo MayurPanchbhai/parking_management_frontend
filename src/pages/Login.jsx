@@ -57,15 +57,14 @@ export function Login({ onLoginSuccess }) {
     try {
       const data = await loginUser(payload);
 
-      // AuthContext.login() writes token & user to localStorage and updates state
-      login(data);
+      await login(data);
 
       if (onLoginSuccess) {
         onLoginSuccess(data);
       }
 
       setFormdata(INITIAL_DATA);
-      navigate("/", { replace: true });
+      navigate("/dashboard", { replace: true });
     } catch (err) {
       const responseData = err?.response?.data;
       setError(

@@ -1,22 +1,18 @@
 /** @format */
 
-import {
-  BrowserRouter,
-  Navigate,
-  Route,
-  Routes,
-  useLocation,
-} from "react-router";
+import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 
 import { AuthProvider, useAuth } from "./context/AuthContext";
+import { ProtectedRoute } from "./components/ProtectedRoute";
+import { PublicOnlyRoute } from "./components/PublicOnlyRoute";
 import { Login } from "./pages/Login";
 import { Signup } from "./pages/Signup";
 import NotFound from "./pages/Notfound";
 import { Home } from "./pages/Home";
+import { Dashboard } from "./pages/Dashboard";
 
-function ProtectedRoute({ children, allowedRoles = [] }) {
-  const { isAuthenticated, user, loading } = useAuth();
-  const location = useLocation();
+function LandingRoute() {
+  const { isAuthenticated, loading } = useAuth();
 
   if (loading) {
     return (
@@ -26,30 +22,7 @@ function ProtectedRoute({ children, allowedRoles = [] }) {
     );
   }
 
-  if (!isAuthenticated) {
-    return <Navigate to="/login" state={{ from: location }} replace />;
-  }
-
-  const role = user?.role;
-  if (allowedRoles.length > 0 && (!role || !allowedRoles.includes(role))) {
-    return <Navigate to="/" replace />;
-  }
-
-  return children;
-}
-
-function PublicOnlyRoute({ children }) {
-  const { isAuthenticated, loading } = useAuth();
-
-  if (loading) {
-    return null;
-  }
-
-  if (isAuthenticated) {
-    return <Navigate to="/" replace />;
-  }
-
-  return children;
+  return isAuthenticated ? <Navigate to="/dashboard" replace /> : <Home />;
 }
 
 export default function App() {
@@ -75,9 +48,13 @@ export default function App() {
           />
           <Route
             path="/"
+            element={<LandingRoute />}
+          />
+          <Route
+            path="/dashboard"
             element={
-              <ProtectedRoute allowedRoles={["user", "admin"]}>
-                <Home />
+              <ProtectedRoute allowedRoles={["customer", "staff", "admin"]}>
+                <Dashboard />
               </ProtectedRoute>
             }
           />
