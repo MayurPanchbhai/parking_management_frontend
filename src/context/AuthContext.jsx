@@ -20,8 +20,13 @@ export function AuthProvider({ children }) {
     setLoading(true);
     try {
       const currentUser = await getCurrentUser();
-      setUser(currentUser ?? fallbackUser);
-      return currentUser ?? fallbackUser;
+      // Keep the login payload's id if an older backend profile response omits it.
+      // Parking lock ownership depends on comparing this id with `lockedBy`.
+      const mergedUser = currentUser
+        ? { ...fallbackUser, ...currentUser, id: currentUser.id ?? currentUser._id ?? fallbackUser?.id ?? fallbackUser?._id }
+        : fallbackUser;
+      setUser(mergedUser ?? null);
+      return mergedUser ?? null;
     } catch (error) {
       if (error.response?.status === 401) {
         setUser(null);

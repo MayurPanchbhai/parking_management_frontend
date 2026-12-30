@@ -1,723 +1,487 @@
 /** @format */
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useAuth } from "../context/AuthContext";
-import { getParking } from "../api/parkingApi";
+import { ParkingColumn } from "../components/ParkingColumn";
+import { BookingSidebar } from "../components/BookingSidebar";
+import {
+  getSlotId,
+  getSlotState,
+  isBookedByUser,
+  isLockedByUser,
+} from "../utils/slotHelpers";
+import {
+  bookParkingSlot,
+  getCheckoutBill,
+  getParking,
+  lockParkingSlot,
+  releaseParkingSlot,
+} from "../api/parkingApi";
 
-function CarIcon() {
-  return (
-    <svg viewBox="0 0 80 42" fill="none" style={{ width: 52, height: 28 }}>
-      <rect x="4" y="8" width="72" height="26" rx="10" fill="#1e293b" />
-      <path d="M18 12h34l10 6v6l-10 6H18l-6-6v-6l6-6Z" fill="#f8fafc" />
-      <rect x="24" y="14" width="16" height="14" rx="3" fill="#334155" />
-      <rect x="44" y="15" width="10" height="12" rx="2" fill="#0f172a" />
-    </svg>
-  );
-}
-
-function LockIcon() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="#d97706"
-      strokeWidth="2.2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      style={{ width: 20, height: 20 }}
-      aria-hidden="true">
-      <rect x="5" y="11" width="14" height="10" rx="2" fill="#fef3c7" />
-      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-    </svg>
-  );
-}
-
-function getSlotState(spot) {
-  const bookedVal = String(spot?.booked ?? "").toLowerCase();
-  if (bookedVal && bookedVal !== "available" && bookedVal !== "free") {
-    return "booked";
+function extractSpotsList(res) {
+  const list = Array.isArray(res)
+    ? res
+    : (res?.slots ?? res?.parkingSpots ?? res?.spots ?? res?.data ?? []);
+  if (!Array.isArray(list)) {
+    throw new Error("Parking response did not contain a list of spots.");
   }
-
-  const statusVal = String(spot?.status ?? "").toLowerCase();
-  if (statusVal === "booked" || statusVal === "occupied") {
-    return "booked";
-  }
-
-  const lockActive =
-    statusVal === "locked" ||
-    Boolean(spot?.isLocked) ||
-    (Boolean(spot?.lockedBy) &&
-      (!spot?.lockExpiresAt || new Date(spot.lockExpiresAt) > new Date()));
-
-  if (lockActive) {
-    return "locked";
-  }
-
-  if (spot?.bookedBy) {
-    return "booked";
-  }
-
-  return "available";
-}
-
-function getOwnerId(value) {
-  if (!value) return null;
-  if (typeof value === "string") return value;
-  return value._id ?? value.id ?? null;
+  return list;
 }
 
 export function Dashboard() {
   const { user } = useAuth();
   const currentUserId = user?._id ?? user?.id ?? null;
 
-  const [parkingSpots, setParkingSpots] = useState([]);
+  const [spots, setSpots] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
+  const [ownedLockId, setOwnedLockId] = useState(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [loading, setLoading] = useState(false);
+  const [actionLoading, setActionLoading] = useState(false);
   const [error, setError] = useState("");
+  const [lockWarning, setLockWarning] = useState("");
+  const [bookingMessage, setBookingMessage] = useState("");
+  const [checkout, setCheckout] = useState(null);
 
-  useEffect(() => {
-    if (!user) return;
-    let active = true;
-
-    async function loadParking() {
-      setLoading(true);
-      setError("");
-
-      try {
-        const data = await getParking();
-        if (!active) return;
-
-        const list = Array.isArray(data)
-          ? data
-          : (data?.slots ?? data?.bookings ?? data?.data ?? []);
-        setParkingSpots(list);
-      } catch (err) {
-        if (!active) return;
-        setError(
-          err?.response?.data?.message ||
-            err?.message ||
-            "Failed to load parking data.",
-        );
-      } finally {
-        if (active) setLoading(false);
-      }
+  const loadSpots = useCallback(async (showSpinner = false) => {
+    if (showSpinner) setLoading(true);
+    setError("");
+    try {
+      const res = await getParking();
+      const list = extractSpotsList(res);
+      setSpots(list);
+      setNowTick(Date.now());
+      return list;
+    } catch (err) {
+      setError(
+        err?.response?.data?.message ||
+          err?.message ||
+          "Could not load parking spots.",
+      );
+      return [];
+    } finally {
+      if (showSpinner) setLoading(false);
     }
+  }, []);
 
-    loadParking();
+  // Initial load + restore any lock owned by the current user
+  useEffect(() => {
+    let active = true;
+    loadSpots(true).then((list) => {
+      if (!active || !currentUserId) return;
+      const mine = list.find(
+        (s) =>
+          getSlotState(s, Date.now()) === "locked" &&
+          isLockedByUser(s, currentUserId),
+      );
+      if (mine) {
+        const id = getSlotId(mine, 0);
+        setSelectedId(id);
+        setOwnedLockId(id);
+      }
+    });
     return () => {
       active = false;
     };
-  }, [user?._id ?? user?.id ?? user]);
+  }, [currentUserId, loadSpots]);
 
-  const {
-    leftColumn,
-    rightColumn,
-    freeCount,
-    lockedCount,
-    bookedCount,
-    selectedSpot,
-  } = useMemo(() => {
-    const mid = Math.ceil(parkingSpots.length / 2);
-    const left = parkingSpots.slice(0, mid);
-    const right = parkingSpots.slice(mid);
+  // 1-second tick while any lock has an expiration time so expired locks revert to Free
+  useEffect(() => {
+    const hasExpiringLock = spots.some((s) => Boolean(s?.lockExpiresAt));
+    if (!hasExpiringLock) return undefined;
 
-    let free = 0;
-    let locked = 0;
-    let booked = 0;
+    const timer = setInterval(() => {
+      setNowTick(Date.now());
+    }, 1000);
 
-    for (const spot of parkingSpots) {
-      const state = getSlotState(spot);
-      if (state === "available") free += 1;
-      else if (state === "locked") locked += 1;
-      else booked += 1;
+    return () => clearInterval(timer);
+  }, [spots]);
+
+  // Refresh all spots as soon as the nearest server lock expires.
+  useEffect(() => {
+    const nextExpiry = spots
+      .filter((spot) => spot?.lockedBy && spot?.lockExpiresAt)
+      .map((spot) => new Date(spot.lockExpiresAt).getTime())
+      .filter((time) => time > Date.now())
+      .sort((a, b) => a - b)[0];
+
+    if (!nextExpiry) return undefined;
+
+    const timer = setTimeout(() => {
+      setNowTick(Date.now());
+      loadSpots(false);
+    }, Math.max(0, nextExpiry - Date.now() + 50));
+
+    return () => clearTimeout(timer);
+  }, [spots, loadSpots]);
+
+  // Poll backend periodically so other users' locks and bookings stay fresh
+  useEffect(() => {
+    const poll = setInterval(() => {
+      loadSpots(false);
+    }, 15000);
+
+    return () => clearInterval(poll);
+  }, [loadSpots]);
+
+  // Only warn if a lock this user actually owned expired or was taken
+  useEffect(() => {
+    if (!ownedLockId) return;
+    const current = spots.find((s, i) => getSlotId(s, i) === ownedLockId);
+    if (!current) {
+      setOwnedLockId(null);
+      if (selectedId === ownedLockId) setSelectedId(null);
+      return;
     }
 
-    const selected =
-      parkingSpots.find(
-        (spot, idx) =>
-          (spot?._id ?? spot?.id ?? spot?.slotname ?? idx) === selectedId,
-      ) || null;
+    const state = getSlotState(current, nowTick);
+    if (state === "booked") {
+      setOwnedLockId(null);
+      if (selectedId === ownedLockId) setSelectedId(null);
+      return;
+    }
 
-    return {
-      leftColumn: left,
-      rightColumn: right,
-      freeCount: free,
-      lockedCount: locked,
-      bookedCount: booked,
-      selectedSpot: selected,
-    };
-  }, [parkingSpots, selectedId]);
+    if (state === "available") {
+      setOwnedLockId(null);
+      if (selectedId === ownedLockId) setSelectedId(null);
+      setLockWarning(`Lock on ${current.slotname} expired. Choose a spot again.`);
+      return;
+    }
 
-  function renderBay(spot, index) {
-    const id = spot?._id ?? spot?.id ?? spot?.slotname ?? index;
-    const label = spot?.slotname || spot?.name || `S-${index + 1}`;
-    const state = getSlotState(spot);
-    const lockedByMe =
-      state === "locked" &&
-      currentUserId &&
-      getOwnerId(spot?.lockedBy) === currentUserId;
-    const selectable = state === "available" || lockedByMe;
-    const isSelected = selectedId === id;
+    if (state === "locked" && !isLockedByUser(current, currentUserId)) {
+      setOwnedLockId(null);
+      if (selectedId === ownedLockId) setSelectedId(null);
+      setLockWarning(
+        `Lock on ${current.slotname} expired or was taken by another user.`,
+      );
+    }
+  }, [spots, ownedLockId, selectedId, nowTick, currentUserId]);
 
-    const bgColor =
-      state === "booked"
-        ? "#f8fafc"
-        : state === "locked"
-          ? lockedByMe
-            ? "#fef3c7"
-            : "#fffbeb"
-          : isSelected
-            ? "#e0f2fe"
-            : "#ffffff";
+  const mid = Math.ceil(spots.length / 2);
+  const leftSpots = spots.slice(0, mid);
+  const rightSpots = spots.slice(mid);
 
-    return (
-      <button
-        key={id}
-        type="button"
-        disabled={!selectable}
-        onClick={() => setSelectedId((prev) => (prev === id ? null : id))}
-        title={
-          state === "locked"
-            ? lockedByMe
-              ? "Locked by you — complete booking"
-              : "Temporarily locked by another driver"
-            : state === "booked"
-              ? "Booked"
-              : "Available"
-        }
-        style={{
-          position: "relative",
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "center",
-          width: "100%",
-          height: 80,
-          border: "none",
-          borderBottom: "1px solid #e2e8f0",
-          backgroundColor: bgColor,
-          outline: isSelected
-            ? "2px solid #0ea5e9"
-            : lockedByMe
-              ? "2px solid #f59e0b"
-              : "none",
-          outlineOffset: "-2px",
-          cursor: selectable ? "pointer" : "not-allowed",
-          transition: "background-color 0.15s ease",
-        }}>
-        {state === "available" && (
-          <span
-            style={{
-              fontSize: 15,
-              fontWeight: 700,
-              letterSpacing: "0.08em",
-              color: isSelected ? "#0284c7" : "#0ea5e9",
-            }}>
-            {label}
-          </span>
-        )}
+  const freeCount = spots.filter(
+    (s) => getSlotState(s, nowTick) === "available",
+  ).length;
+  const lockedCount = spots.filter(
+    (s) => getSlotState(s, nowTick) === "locked",
+  ).length;
+  const bookedCount = spots.filter(
+    (s) => getSlotState(s, nowTick) === "booked",
+  ).length;
 
-        {state === "locked" && (
-          <>
-            <LockIcon />
-            <span
-              style={{
-                fontSize: 10,
-                fontWeight: 700,
-                color: "#b45309",
-                marginTop: 2,
-              }}>
-              {lockedByMe ? `${label} · YOUR LOCK` : `${label} · LOCKED`}
-            </span>
-          </>
-        )}
+  const selectedSpot =
+    spots.find((s, i) => getSlotId(s, i) === selectedId) || null;
 
-        {state === "booked" && (
-          <>
-            <CarIcon />
-            <span style={{ fontSize: 10, color: "#94a3b8", marginTop: 2 }}>
-              {label}
-            </span>
-          </>
-        )}
-      </button>
-    );
+  const myBookedSpots = spots.filter(
+    (s) =>
+      getSlotState(s, nowTick) === "booked" && isBookedByUser(s, currentUserId),
+  );
+  const hasActiveBooking = myBookedSpots.length > 0;
+  const activeParkingSpot = myBookedSpots[0] ?? null;
+
+  async function handleSelectSlot(nextId) {
+    if (actionLoading || hasActiveBooking) return;
+    setError("");
+    setLockWarning("");
+    setBookingMessage("");
+
+    if (nextId === null) {
+      setSelectedId(null);
+      return;
+    }
+
+    const targetSpot = spots.find((s, i) => getSlotId(s, i) === nextId);
+    if (!targetSpot?._id) return;
+
+    setActionLoading(true);
+    try {
+      const lockRes = await lockParkingSlot(targetSpot._id);
+      // Refresh first so the ownership effect sees the new locked state.
+      // Setting ownedLockId while `spots` still says available clears selection.
+      await loadSpots(false);
+      setSelectedId(nextId);
+      setOwnedLockId(nextId);
+      setLockWarning(
+        lockRes?.message || `${targetSpot.slotname} is locked for you.`,
+      );
+    } catch (err) {
+      setOwnedLockId(null);
+      setLockWarning(
+        err?.response?.data?.message ||
+          "Parking spot is already locked or booked.",
+      );
+      await loadSpots(false);
+    } finally {
+      setActionLoading(false);
+    }
+  }
+
+  async function handleBook() {
+    if (!selectedSpot?._id || actionLoading || hasActiveBooking) return;
+    setError("");
+    setLockWarning("");
+    setBookingMessage("");
+    setActionLoading(true);
+
+    try {
+      const res = await bookParkingSlot({
+        slotId: selectedSpot._id,
+        vehicleNumber: user?.vehicleNumber,
+      });
+      setBookingMessage(
+        res?.message || `Your slot ${selectedSpot.slotname} is booked.`,
+      );
+      setSelectedId(null);
+      setOwnedLockId(null);
+      await loadSpots(false);
+    } catch (err) {
+      setLockWarning(
+        err?.response?.data?.message ||
+          "Could not book slot. Lock may have expired.",
+      );
+      await loadSpots(false);
+    } finally {
+      setActionLoading(false);
+    }
+  }
+
+  async function handleCheckout(spot) {
+    if (!spot?._id || actionLoading) return;
+    setError("");
+    setActionLoading(true);
+    try {
+      const preview = await getCheckoutBill(spot._id);
+      setCheckout({ spot, billing: preview?.data?.billing });
+    } catch (err) {
+      setLockWarning(err?.response?.data?.message || "Could not calculate checkout bill.");
+    } finally {
+      setActionLoading(false);
+    }
+  }
+
+  async function confirmCheckout() {
+    if (!checkout?.spot?._id || actionLoading) return;
+    setActionLoading(true);
+    setError("");
+    try {
+      const result = await releaseParkingSlot({ slotId: checkout.spot._id });
+      setBookingMessage(result?.message || `${checkout.spot.slotname} released.`);
+      setCheckout(null);
+      await loadSpots(false);
+    } catch (err) {
+      setLockWarning(err?.response?.data?.message || "Could not release parking slot.");
+    } finally {
+      setActionLoading(false);
+    }
   }
 
   return (
-    <div
-      style={{
-        minHeight: "100vh",
-        backgroundColor: "#f1f5f9",
-        color: "#0f172a",
-      }}>
-      <style>{`
-        .pf-shell {
-          max-width: 1100px;
-          margin: 0 auto;
-          padding: 16px 12px 92px;
-        }
-        .pf-layout {
-          display: grid;
-          grid-template-columns: 1fr;
-          gap: 20px;
-          align-items: start;
-        }
-        .pf-sidebar-book {
-          display: none;
-        }
-        .pf-mobile-book {
-          display: block;
-          position: fixed;
-          left: 0;
-          right: 0;
-          bottom: 0;
-          z-index: 20;
-        }
-        @media (min-width: 900px) {
-          .pf-shell {
-            padding: 28px 24px 40px;
-          }
-          .pf-layout {
-            grid-template-columns: minmax(420px, 1.3fr) minmax(300px, 0.9fr);
-            gap: 28px;
-          }
-          .pf-sidebar {
-            position: sticky;
-            top: 24px;
-          }
-          .pf-sidebar-book {
-            display: block;
-          }
-          .pf-mobile-book {
-            display: none;
-          }
-        }
-      `}</style>
-
-      <header
-        style={{
-          backgroundColor: "#ffffff",
-          borderBottom: "1px solid #e2e8f0",
-        }}>
-        <div
-          style={{
-            maxWidth: 1100,
-            margin: "0 auto",
-            padding: "14px 20px",
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 12,
-          }}>
-          <div>
-            <div style={{ fontSize: 18, fontWeight: 800, color: "#0f172a" }}>
-              ParkFlow · {user?.name || "Driver"}
-            </div>
-            <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
-              {user?.contactNumber || "—"} · {user?.vehicleNumber || "—"} ·{" "}
-              {user?.role || "customer"}
-            </div>
-          </div>
-
-          <span
+    <div style={{ minHeight: "100vh", background: "#e8eef5", padding: 20, color: "#0f172a" }}>
+      <div style={{ maxWidth: 1040, margin: "0 auto" }}>
+        <header style={{ marginBottom: 16 }}>
+          <h1
             style={{
-              backgroundColor: "#f0f9ff",
-              color: "#0284c7",
-              fontSize: 12,
-              fontWeight: 700,
-              padding: "6px 12px",
-              borderRadius: 999,
+              margin: 0,
+              fontSize: 24,
+              color: "#0f172a",
+              fontWeight: 800,
             }}>
-            {freeCount} Free · {lockedCount} Locked
-          </span>
-        </div>
-      </header>
+            ParkFlow · {user?.name || "Driver"}
+          </h1>
+          <p style={{ margin: "4px 0 0", fontSize: 13, color: "#64748b" }}>
+            {freeCount} free · {lockedCount} locked · {bookedCount} booked
+          </p>
+        </header>
 
-      <main className="pf-shell">
-        {loading && (
-          <div
-            style={{
-              backgroundColor: "#ffffff",
-              borderRadius: 16,
-              padding: 32,
-              color: "#64748b",
-              fontSize: 14,
-              border: "1px solid #e2e8f0",
-            }}>
-            Loading parking slots...
-          </div>
-        )}
-
-        {error && (
-          <div
-            style={{
-              padding: 16,
-              borderRadius: 12,
-              backgroundColor: "#fef2f2",
-              border: "1px solid #fecaca",
-              color: "#dc2626",
-              fontSize: 14,
-            }}>
-            {error}
-          </div>
-        )}
+        {loading && <p>Loading spots...</p>}
+        {error && <p style={{ color: "#dc2626" }}>{error}</p>}
 
         {!loading && !error && (
-          <div className="pf-layout">
-            <section
+          <>
+            <div
               style={{
-                backgroundColor: "#ffffff",
-                borderRadius: 18,
-                border: "1px solid #e2e8f0",
-                boxShadow: "0 8px 24px rgba(15, 23, 42, 0.05)",
-                overflow: "hidden",
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))",
+                gap: 20,
+                alignItems: "start",
               }}>
-              <div style={{ height: 5, backgroundColor: "#e2e8f0" }}>
-                <div
-                  style={{
-                    width: `${
-                      parkingSpots.length
-                        ? (freeCount / parkingSpots.length) * 100
-                        : 0
-                    }%`,
-                    height: "100%",
-                    backgroundColor: "#38bdf8",
-                    transition: "width 0.2s ease",
-                  }}
-                />
-              </div>
-
-              <div style={{ padding: "20px 18px 14px" }}>
+              <section
+                style={{
+                  background: "#fff",
+                  borderRadius: 16,
+                  border: "1px solid #e2e8f0",
+                  padding: 16,
+                }}>
                 <div
                   style={{
                     display: "grid",
-                    gridTemplateColumns: "1fr 64px 1fr",
-                    gap: 10,
-                    alignItems: "stretch",
+                    gridTemplateColumns: "1fr 48px 1fr",
+                    gap: 8,
                   }}>
-                  <div style={{ display: "flex", flexDirection: "column" }}>
-                    <div
-                      style={{
-                        height: 44,
-                        border: "1px solid #e2e8f0",
-                        borderBottom: "none",
-                        borderTopLeftRadius: 44,
-                      }}
-                    />
-                    <div
-                      style={{
-                        borderLeft: "1px solid #e2e8f0",
-                        borderRight: "1px solid #e2e8f0",
-                        borderTop: "1px solid #e2e8f0",
-                      }}>
-                      {leftColumn.map((spot, idx) => renderBay(spot, idx))}
-                    </div>
-                    <div
-                      style={{
-                        height: 58,
-                        border: "1px solid #e2e8f0",
-                        borderTop: "none",
-                        borderBottomLeftRadius: 44,
-                        display: "flex",
-                        alignItems: "flex-end",
-                        justifyContent: "center",
-                        paddingBottom: 8,
-                        fontSize: 10,
-                        fontWeight: 700,
-                        color: "#94a3b8",
-                      }}>
-                      PILLAR NO. 23
-                    </div>
-                  </div>
+                  <ParkingColumn
+                    spots={leftSpots}
+                    startIndex={0}
+                    side="left"
+                    pillarLabel="PILLAR 23"
+                    currentUserId={currentUserId}
+                    selectedId={selectedId}
+                    nowTick={nowTick}
+                    disabled={actionLoading || hasActiveBooking}
+                    onSelect={handleSelectSlot}
+                  />
 
                   <div
                     style={{
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "center",
-                      backgroundColor: "#f8fafc",
-                      borderRadius: 12,
-                      margin: "44px 0 58px",
-                    }}>
-                    <span
-                      style={{
-                        writingMode: "vertical-rl",
-                        transform: "rotate(180deg)",
-                        fontSize: 12,
-                        fontWeight: 700,
-                        letterSpacing: "0.24em",
-                        color: "#cbd5e1",
-                        whiteSpace: "nowrap",
-                      }}>
-                      {freeCount} SLOTS FREE
-                    </span>
-                  </div>
-
-                  <div style={{ display: "flex", flexDirection: "column" }}>
-                    <div
-                      style={{
-                        height: 44,
-                        border: "1px solid #e2e8f0",
-                        borderBottom: "none",
-                        borderTopRightRadius: 44,
-                      }}
-                    />
-                    <div
-                      style={{
-                        borderLeft: "1px solid #e2e8f0",
-                        borderRight: "1px solid #e2e8f0",
-                        borderTop: "1px solid #e2e8f0",
-                      }}>
-                      {rightColumn.map((spot, idx) =>
-                        renderBay(spot, leftColumn.length + idx),
-                      )}
-                    </div>
-                    <div
-                      style={{
-                        height: 58,
-                        border: "1px solid #e2e8f0",
-                        borderTop: "none",
-                        borderBottomRightRadius: 44,
-                        display: "flex",
-                        alignItems: "flex-end",
-                        justifyContent: "center",
-                        paddingBottom: 8,
-                        fontSize: 10,
-                        fontWeight: 700,
-                        color: "#94a3b8",
-                      }}>
-                      PILLAR NO. 24
-                    </div>
-                  </div>
-                </div>
-
-                <div style={{ textAlign: "center", padding: "16px 0 4px" }}>
-                  <div style={{ fontSize: 11, color: "#94a3b8" }}>↑</div>
-                  <div
-                    style={{
-                      fontSize: 12,
+                      color: "#64748b",
+                      fontSize: 11,
                       fontWeight: 700,
-                      letterSpacing: "0.14em",
-                      color: "#22c55e",
+                      writingMode: "vertical-rl",
+                      transform: "rotate(180deg)",
                     }}>
-                    ENTRY
+                    {freeCount} FREE
                   </div>
-                </div>
-              </div>
-            </section>
 
-            <aside className="pf-sidebar">
-              <div
-                style={{
-                  backgroundColor: "#ffffff",
-                  borderRadius: 18,
-                  border: "1px solid #e2e8f0",
-                  boxShadow: "0 8px 24px rgba(15, 23, 42, 0.05)",
-                  padding: 20,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 18,
-                }}>
+                  <ParkingColumn
+                    spots={rightSpots}
+                    startIndex={mid}
+                    side="right"
+                    pillarLabel="PILLAR 24"
+                    currentUserId={currentUserId}
+                    selectedId={selectedId}
+                    nowTick={nowTick}
+                    disabled={actionLoading || hasActiveBooking}
+                    onSelect={handleSelectSlot}
+                  />
+                </div>
+
+                <div
+                  style={{
+                    textAlign: "center",
+                    marginTop: 12,
+                    color: "#15803d",
+                    fontWeight: 700,
+                    fontSize: 12,
+                  }}>
+                  ↑ ENTRY
+                </div>
+              </section>
+
+              <BookingSidebar
+                freeCount={freeCount}
+                lockedCount={lockedCount}
+                bookedCount={bookedCount}
+                selectedSpot={selectedSpot}
+                vehicleNumber={user?.vehicleNumber}
+                nowTick={nowTick}
+                lockWarning={lockWarning}
+                bookingMessage={bookingMessage}
+                actionLoading={actionLoading}
+                hasActiveBooking={hasActiveBooking}
+                onBook={handleBook}
+              />
+            </div>
+
+            <section
+              style={{
+                marginTop: 24,
+                background: "#fff",
+                borderRadius: 16,
+                border: "1px solid #e2e8f0",
+                padding: 20,
+              }}>
+              <h2 style={{ margin: "0 0 12px", fontSize: 16 }}>
+                Your Booked Slots ({myBookedSpots.length})
+              </h2>
+
+              {myBookedSpots.length === 0 ? (
+                <p style={{ margin: 0, fontSize: 13, color: "#64748b" }}>
+                  No slots booked by you yet.
+                </p>
+              ) : (
                 <div
                   style={{
                     display: "grid",
-                    gridTemplateColumns: "repeat(3, 1fr)",
-                    gap: 10,
+                    gridTemplateColumns:
+                      "repeat(auto-fill, minmax(190px, 1fr))",
+                    gap: 12,
                   }}>
-                  <div
-                    style={{
-                      backgroundColor: "#f0f9ff",
-                      borderRadius: 12,
-                      padding: 12,
-                      textAlign: "center",
-                    }}>
+                  {myBookedSpots.map((spot) => (
                     <div
+                      key={spot._id ?? spot.slotname}
                       style={{
-                        fontSize: 20,
-                        fontWeight: 800,
-                        color: "#0284c7",
+                        border: "1px solid #bae6fd",
+                        background: "#f0f9ff",
+                        borderRadius: 12,
+                        padding: 14,
                       }}>
-                      {freeCount}
-                    </div>
-                    <div style={{ fontSize: 11, color: "#0369a1" }}>Free</div>
-                  </div>
-                  <div
-                    style={{
-                      backgroundColor: "#fffbeb",
-                      borderRadius: 12,
-                      padding: 12,
-                      textAlign: "center",
-                    }}>
-                    <div
-                      style={{
-                        fontSize: 20,
-                        fontWeight: 800,
-                        color: "#b45309",
-                      }}>
-                      {lockedCount}
-                    </div>
-                    <div style={{ fontSize: 11, color: "#92400e" }}>Locked</div>
-                  </div>
-                  <div
-                    style={{
-                      backgroundColor: "#f8fafc",
-                      borderRadius: 12,
-                      padding: 12,
-                      textAlign: "center",
-                    }}>
-                    <div
-                      style={{
-                        fontSize: 20,
-                        fontWeight: 800,
-                        color: "#475569",
-                      }}>
-                      {bookedCount}
-                    </div>
-                    <div style={{ fontSize: 11, color: "#64748b" }}>Booked</div>
-                  </div>
-                </div>
-
-                <div
-                  style={{
-                    borderTop: "1px solid #e2e8f0",
-                    paddingTop: 16,
-                  }}>
-                  <div
-                    style={{
-                      fontSize: 12,
-                      fontWeight: 700,
-                      textTransform: "uppercase",
-                      letterSpacing: "0.06em",
-                      color: "#64748b",
-                    }}>
-                    Selected Slot
-                  </div>
-                  {selectedSpot ? (
-                    <div style={{ marginTop: 8 }}>
-                      <div
-                        style={{
-                          fontSize: 24,
-                          fontWeight: 800,
-                          color: "#0284c7",
-                        }}>
-                        {selectedSpot.slotname}
+                      <div style={{ fontWeight: 800, color: "#0369a1" }}>
+                        🚗 {spot.slotname}
                       </div>
                       <div
                         style={{
-                          fontSize: 13,
+                          fontSize: 12,
                           color: "#475569",
                           marginTop: 4,
                         }}>
-                        State: {getSlotState(selectedSpot)} · Vehicle:{" "}
-                        {user?.vehicleNumber || "—"}
+                        Vehicle:{" "}
+                        {spot.vehicalNumber || user?.vehicleNumber || "—"}
                       </div>
+                      <button
+                        type="button"
+                        disabled={actionLoading}
+                        onClick={() => handleCheckout(spot)}
+                        style={{ marginTop: 10, padding: "8px 12px", border: 0, borderRadius: 8, background: "#0f766e", color: "white", fontWeight: 700, cursor: actionLoading ? "wait" : "pointer" }}>
+                        Checkout and release
+                      </button>
                     </div>
-                  ) : (
-                    <p style={{ fontSize: 13, color: "#94a3b8", marginTop: 6 }}>
-                      Click any available slot on the map to select it.
-                    </p>
-                  )}
+                  ))}
                 </div>
+              )}
+            </section>
 
-                <div
-                  style={{
-                    display: "flex",
-                    flexWrap: "wrap",
-                    gap: 14,
-                    fontSize: 12,
-                    color: "#64748b",
-                    borderTop: "1px solid #e2e8f0",
-                    paddingTop: 14,
-                  }}>
-                  <span
-                    style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span
-                      style={{
-                        width: 10,
-                        height: 10,
-                        borderRadius: 3,
-                        backgroundColor: "#0ea5e9",
-                        display: "inline-block",
-                      }}
-                    />
-                    Available
-                  </span>
-                  <span
-                    style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span
-                      style={{
-                        width: 10,
-                        height: 10,
-                        borderRadius: 3,
-                        backgroundColor: "#f59e0b",
-                        display: "inline-block",
-                      }}
-                    />
-                    Locked
-                  </span>
-                  <span
-                    style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span
-                      style={{
-                        width: 10,
-                        height: 10,
-                        borderRadius: 3,
-                        backgroundColor: "#334155",
-                        display: "inline-block",
-                      }}
-                    />
-                    Booked
-                  </span>
+            {activeParkingSpot && (
+              <section
+                style={{
+                  marginTop: 16,
+                  background: "#fff",
+                  borderRadius: 16,
+                  border: "1px solid #bbf7d0",
+                  padding: 20,
+                }}>
+                <h2 style={{ margin: "0 0 12px", fontSize: 16, color: "#166534" }}>
+                  My Parking
+                </h2>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12 }}>
+                  <div><strong>Name</strong><div>{user?.name || "—"}</div></div>
+                  <div><strong>Vehicle number</strong><div>{activeParkingSpot.vehicalNumber || user?.vehicleNumber || "—"}</div></div>
+                  <div><strong>Parking spot</strong><div>{activeParkingSpot.slotname}</div></div>
+                  <div><strong>Parked since</strong><div>{activeParkingSpot.parkingTime ? new Date(activeParkingSpot.parkingTime).toLocaleString() : "—"}</div></div>
                 </div>
-
-                <div className="pf-sidebar-book">
-                  <button
-                    type="button"
-                    disabled={!selectedSpot}
-                    style={{
-                      width: "100%",
-                      height: 50,
-                      border: "none",
-                      borderRadius: 12,
-                      color: "#ffffff",
-                      fontSize: 14,
-                      fontWeight: 700,
-                      letterSpacing: "0.14em",
-                      cursor: selectedSpot ? "pointer" : "not-allowed",
-                      background: selectedSpot
-                        ? "linear-gradient(90deg, #38bdf8 0%, #6366f1 55%, #a855f7 100%)"
-                        : "linear-gradient(90deg, #7dd3fc 0%, #c4b5fd 100%)",
-                    }}>
-                    {selectedSpot ? `BOOK ${selectedSpot.slotname}` : "BOOK"}
-                  </button>
-                </div>
+              </section>
+            )}
+            {checkout && (
+              <div role="dialog" aria-modal="true" aria-labelledby="checkout-title" style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,.55)", display: "grid", placeItems: "center", padding: 20, zIndex: 10 }}>
+                <section style={{ width: "min(100%, 420px)", background: "white", borderRadius: 16, padding: 22, color: "#0f172a" }}>
+                  <h2 id="checkout-title" style={{ marginTop: 0 }}>Checkout {checkout.spot.slotname}</h2>
+                  <p>Duration: {checkout.billing?.durationMinutes ?? 0} minutes</p>
+                  <p>Rate: ₹{checkout.billing?.ratePerHour ?? 0} per hour</p>
+                  <p style={{ fontSize: 22, fontWeight: 800 }}>Amount due: ₹{checkout.billing?.amount ?? 0}</p>
+                  <p style={{ color: "#64748b", fontSize: 12 }}>Confirm simulated payment to release this slot.</p>
+                  {error && <p style={{ color: "#dc2626" }}>{error}</p>}
+                  <div style={{ display: "flex", gap: 10 }}>
+                    <button type="button" disabled={actionLoading} onClick={() => setCheckout(null)} style={{ border: "1px solid #cbd5e1", borderRadius: 8, padding: "9px 12px", background: "#fff", color: "#334155", fontWeight: 600, cursor: actionLoading ? "not-allowed" : "pointer" }}>Cancel</button>
+                    <button type="button" disabled={actionLoading} onClick={confirmCheckout} style={{ border: 0, borderRadius: 8, padding: "9px 12px", background: actionLoading ? "#94a3b8" : "#0f766e", color: "#fff", fontWeight: 700, cursor: actionLoading ? "wait" : "pointer" }}>{actionLoading ? "Processing..." : "Confirm payment and release"}</button>
+                  </div>
+                </section>
               </div>
-            </aside>
-          </div>
+            )}
+          </>
         )}
-      </main>
-
-      <div className="pf-mobile-book">
-        <button
-          type="button"
-          disabled={!selectedSpot}
-          style={{
-            width: "100%",
-            height: 56,
-            border: "none",
-            color: "#ffffff",
-            fontSize: 14,
-            fontWeight: 700,
-            letterSpacing: "0.16em",
-            cursor: selectedSpot ? "pointer" : "not-allowed",
-            background: selectedSpot
-              ? "linear-gradient(90deg, #38bdf8 0%, #6366f1 55%, #a855f7 100%)"
-              : "linear-gradient(90deg, #7dd3fc 0%, #c4b5fd 100%)",
-          }}>
-          {selectedSpot ? `BOOK ${selectedSpot.slotname}` : "BOOK"}
-        </button>
       </div>
     </div>
   );
